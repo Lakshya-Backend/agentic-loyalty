@@ -108,14 +108,51 @@ four outputs must be hand-verified because the generator is known to corrupt the
 
 ## Agentic operations tooling
 
-**Fleet monitor** — polls production every 5 minutes across all tenants and correlates git
-state against what is actually deployed, so a commit that affects a pending mobile release
-is visible before it ships.
+Two of these are included here as standalone, runnable scripts — generic re-implementations
+of techniques built for the platform, with nothing platform-specific in them. Both work on
+any repo or fleet, and both exit non-zero so they drop into cron or CI.
 
-**Propagation tracker** — answers "did fix X reach tenant Y?" across a 10+ branch release
-fleet. Naive `git branch --contains` gives false negatives here, because propagation is
-cherry-pick-only and merge counts are zero fleet-wide; it matches on `git cherry` patch-ids
-plus subject, and distinguishes inherited from tenant-specific commits.
+### [`propagation-check.sh`](./propagation-check.sh) — did fix X actually reach every branch?
+
+On a fleet of per-customer release branches where fixes propagate by **cherry-pick, not
+merge**, `git branch --contains <sha>` is wrong for *every* branch — the cherry-picked copy
+is a different commit object. The command looks authoritative and tells you the opposite of
+the truth.
+
+The fix is to compare by **patch-id** (a hash of the diff, stable across cherry-picks) via
+`git cherry`, with subject matching as a *separate, weaker* signal — because a pick that was
+hand-resolved through a conflict has a different diff and therefore a different patch-id,
+while still being the same fix. Patch-id alone under-reports those; subject alone
+over-reports. It prints both verdicts distinctly rather than collapsing them into a
+confident-looking boolean.
+
+```
+fix     a1b2c3d  fix(scan): reject duplicate role scan
+patch   9f2c41ab8d3e7c50
+
+BRANCH                      VERDICT    EVIDENCE
+customer-a/release-2026-08   PRESENT    patch-id match (cherry-picked)
+customer-b/release-2026-08   LIKELY     subject match at 3e91f2a (diff differs — verify by hand)
+customer-c/release-2026-07   MISSING    no matching patch-id or subject
+```
+
+### [`fleet-drift.sh`](./fleet-drift.sh) — is what's *running* what you think you shipped?
+
+A pipeline that pushes an image is not a deploy. Where compose files are live-edited on the
+host rather than held in git, three states drift apart silently: the branch tip you believe
+is live, the tag pinned on the host, and the image the container is **actually** running.
+
+Each of these has happened: a green build against the wrong branch (a bare `actions/checkout`
+with no `ref:` builds whatever it is dispatched on); a pull that no-ops because the pin still
+points at the old tag; a pin bumped to a tag that was never pushed, so the pull 404s and the
+old container keeps serving.
+
+They share one failure mode — **the deploy looks successful.** Nothing errors. You discover
+it when a fix you shipped days ago turns out never to have been running. So the script
+compares all three per stack and alerts on *divergence* rather than on failure.
+
+`PIN != RUNNING` is the one to act on first: the container is serving something other than
+what the host is configured to start, so the next reboot silently changes production.
 
 ---
 
